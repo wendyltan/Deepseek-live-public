@@ -8,12 +8,15 @@ from __future__ import annotations
 import statistics
 from app.r441_pcm_quality import summary
 from app.r526_buffered_voice_smoothing import audioop
+from app.voice_loudness_config import (
+    PEAK_LIMIT as MAX_PEAK,
+    R503_ENVELOPE_BASELINE_MIN,
+    R503_ENVELOPE_VOICE_MIN as VOICE_MIN,
+    R503_RECOVERY_MAX_BOOST as MAX_BOOST,
+)
 
 FRAME_BYTES=48000 # 1 second, mono PCM16 24 kHz
 BLOCK_BYTES=480 # 10 ms
-MAX_PEAK=28000
-VOICE_MIN=500
-MAX_BOOST=1.65
 
 def recover_sustained_voice_dips(pcm:bytes)->tuple[bytes,dict[str,int]]:
     if not isinstance(pcm,bytes) or not pcm or len(pcm)%2:
@@ -34,7 +37,7 @@ def recover_sustained_voice_dips(pcm:bytes)->tuple[bytes,dict[str,int]]:
     if len(early)<2:return pcm,base
     baseline=int(statistics.median(early))
     base["baseline_rms"]=baseline
-    if baseline<1100:return pcm,base
+    if baseline<R503_ENVELOPE_BASELINE_MIN:return pcm,base
     quiet={i for i in valid if measures[i].active_rms < baseline*.70}
     runs=[];start=last=None
     for i in sorted(quiet):

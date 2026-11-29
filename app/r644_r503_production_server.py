@@ -52,6 +52,20 @@ assert PORT in (8906,8907,8908)
 EXPECTED_REFERENCE_SHA256=hashlib.sha256(REFERENCE.read_bytes()).hexdigest()
 os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
 
+DEFAULT_STREAMING_INTERVAL = 0.64
+
+
+def _streaming_interval():
+    try:
+        seconds = float(os.environ.get("DAFEIYU_R503_STREAMING_INTERVAL",
+                                       DEFAULT_STREAMING_INTERVAL))
+    except ValueError:
+        return DEFAULT_STREAMING_INTERVAL
+    # Keep each chunk shorter than the client's 10 s PCM limit and bound
+    # the amount of generation between cancellation checks.
+    return seconds if 0.32 <= seconds <= 4.0 else DEFAULT_STREAMING_INTERVAL
+
+
 class Engine:
     def __init__(self):
         self.executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="qwen3-stream")
@@ -74,9 +88,12 @@ class Engine:
             started=time.monotonic()
             self.model=load_model(str(MODEL))
             print("R505_MODEL_LOADED",round(time.monotonic()-started,2),flush=True)
+            self.streaming_interval = _streaming_interval()
+            self.ref_audio = str(REFERENCE)
+            self._cache_reference(mx)
             # Prewarm the SAME reference speaker and true streaming path.
-            warm=self.model.generate(text="嗯，知道啦。",ref_audio=str(REFERENCE),ref_text=REF_TEXT,
-               lang_code="chinese",stream=True,streaming_interval=0.64,
+            warm=self.model.generate(text="嗯，知道啦。",ref_audio=self.ref_audio,ref_text=REF_TEXT,
+               lang_code="chinese",stream=True,streaming_interval=self.streaming_interval,
                streaming_context_size=25,max_tokens=100,temperature=.70)
             for part in warm: mx.eval(part.audio)
             self.ready=True
@@ -84,6 +101,27 @@ class Engine:
         except Exception as e:
             self.error=type(e).__name__
             print("R505_WARMUP_FAILED",self.error,flush=True)
+
+    def _cache_reference(self, mx):
+        try:
+            from mlx_audio.utils import load_audio
+            ref_audio = load_audio(str(REFERENCE), sample_rate=self.model.sample_rate)
+            mx.eval(ref_audio)
+            self.ref_audio = ref_audio
+            extract = self.model.extract_speaker_embedding
+            embedding = extract(ref_audio)
+            mx.eval(embedding)
+
+            def extract_speaker_embedding(audio, sr=24000):
+                if audio is ref_audio and sr == 24000:
+                    return embedding
+                return extract(audio, sr)
+
+            # Instance-local to the serial worker. Do not store the array as
+            # an MLX model parameter or replace the library's decoder state.
+            self.model.extract_speaker_embedding = extract_speaker_embedding
+        except Exception as exc:
+            print("R505_REFERENCE_CACHE_FALLBACK", type(exc).__name__, flush=True)
 
     def schedule(self,text):
         with self.lock:
@@ -114,11 +152,13 @@ class Engine:
             random.seed(20261017)
             np.random.seed(20261017)
             mx.random.seed(20261017)
-            out=self.model.generate(
-                text=job["text"],ref_audio=str(REFERENCE),ref_text=REF_TEXT,
-                lang_code="chinese",stream=True,streaming_interval=0.64,
-                streaming_context_size=25,max_tokens=700,temperature=.70,
-                verbose=False)
+            out=()
+            if not job["signal"].is_set():
+                out=self.model.generate(
+                    text=job["text"],ref_audio=self.ref_audio,ref_text=REF_TEXT,
+                    lang_code="chinese",stream=True,streaming_interval=self.streaming_interval,
+                    streaming_context_size=25,max_tokens=700,temperature=.70,
+                    verbose=False)
             for result in out:
                 if job["signal"].is_set():cancelled=True;break
                 audio=result.audio;mx.eval(audio)
@@ -134,6 +174,7 @@ class Engine:
                     "type":"audio","seq":count,"rate":rate,"frames":len(samples),
                     "elapsed_s":round(now,3),"pcm_b64":base64.b64encode(raw).decode("ascii")
                 },timeout=10)
+                if job["signal"].is_set():break
             if job["signal"].is_set():cancelled=True
             total=time.monotonic()-started
             job["queue"].put({

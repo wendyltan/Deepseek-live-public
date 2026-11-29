@@ -7,9 +7,12 @@ Open-Meteo model forecast, CC BY 4.0 attribution in spoken result.
 from __future__ import annotations
 import os
 from datetime import datetime, timedelta
+from http.client import HTTPException
+from os import environ
 from zoneinfo import ZoneInfo
+from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import Request, build_opener, ProxyHandler
+from urllib.request import Request, build_opener, getproxies, proxy_bypass, ProxyHandler
 import json
 import math
 import re
@@ -19,6 +22,8 @@ LATITUDE=float(os.environ.get("DAFEIYU_WEATHER_LATITUDE","0"))
 LONGITUDE=float(os.environ.get("DAFEIYU_WEATHER_LONGITUDE","0"))
 TIMEZONE=ZoneInfo(os.environ.get("DAFEIYU_WEATHER_TIMEZONE","Asia/Shanghai"))
 WEATHER_API="https://api.open-meteo.com/v1/forecast"
+DIRECT_TIMEOUT=3.5
+PROXY_TIMEOUT=4.0
 CONDITION={
     0:"晴",1:"大部晴朗",2:"多云间晴",3:"阴",
     45:"有雾",48:"有雾凇",51:"小毛毛雨",53:"毛毛雨",55:"较强毛毛雨",
@@ -39,7 +44,7 @@ def accepts(transcript):
     return True
 
 def _number(value,lo,hi):
-    if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value):
+    if type(value) not in (int,float) or (isinstance(value,float) and not math.isfinite(value)):
         raise WeatherUnavailable("weather_numeric_invalid")
     if not lo<=value<=hi:raise WeatherUnavailable("weather_numeric_out_of_range")
     return value
@@ -59,7 +64,8 @@ def _parse(data,now):
     today=daily.get("time")
     if not isinstance(today,list) or not today or today[0]!=str(now.date()):
         raise WeatherUnavailable("weather_daily_date_mismatch")
-    condition=CONDITION.get(current.get("weather_code"))
+    code=current.get("weather_code")
+    condition=CONDITION.get(code) if type(code) is int else None
     if condition is None:raise WeatherUnavailable("weather_code_unknown")
     temp=_number(current.get("temperature_2m"),-70,60)
     wind=_number(current.get("wind_speed_10m"),0,200)
@@ -77,21 +83,40 @@ def _parse(data,now):
             f"今天预计{low:g}至{hi:g}度，最高降水概率约{risk:g}%。"
             "这是天气预报数据，实际情况可能不同。")
 
+def _read_weather(request, opener, timeout):
+    with opener.open(request,timeout=timeout) as response:
+        if getattr(response,"status",200)!=200:raise WeatherUnavailable("weather_http_status")
+        raw=response.read(16385)
+    if len(raw)>16384:raise WeatherUnavailable("weather_payload_too_large")
+    return raw
+
+
+def _fetch_weather(request):
+    try:
+        return _read_weather(request, build_opener(ProxyHandler({})), DIRECT_TIMEOUT)
+    except HTTPError:
+        raise  # An upstream rejection is not a transport failure.
+    except (OSError, HTTPException):
+        if environ.get("DAFEIYU_WEATHER_ALLOW_PROXY_FALLBACK", "1") != "1":
+            raise
+        proxies = getproxies()
+        if not proxies.get("https") or proxy_bypass(request.host):
+            raise
+    return _read_weather(request, build_opener(ProxyHandler(proxies)), PROXY_TIMEOUT)
+
+
 def current_chikan_weather(transcript,*,opener=None,clock=None):
     if not accepts(transcript):return None
     params=urlencode({
         "latitude":LATITUDE,"longitude":LONGITUDE,
         "current":"temperature_2m,weather_code,wind_speed_10m",
         "daily":"temperature_2m_min,temperature_2m_max,precipitation_probability_max",
-        "forecast_days":1,"timezone":"Asia/Shanghai"})
+        "forecast_days":1,"timezone":TIMEZONE.key})
     request=Request(WEATHER_API+"?"+params,headers={"User-Agent":"DeepseekLive-ReadOnlyWeather/1"})
-    if opener is None:opener=build_opener(ProxyHandler({}))
     try:
-        with opener.open(request,timeout=7) as response:
-            if getattr(response,"status",200)!=200:raise WeatherUnavailable("weather_http_status")
-            raw=response.read(16385)
-        if len(raw)>16384:raise WeatherUnavailable("weather_payload_too_large")
+        raw = (_fetch_weather(request) if opener is None else
+               _read_weather(request, opener, DIRECT_TIMEOUT))
         decoded=json.loads(raw)
         return _parse(decoded,(clock or (lambda:datetime.now(TIMEZONE)))())
-    except (ValueError,TypeError,UnicodeError,OSError,TimeoutError) as exc:
+    except (ValueError,TypeError,OSError,HTTPException) as exc:
         raise WeatherUnavailable("weather_source_unavailable") from exc

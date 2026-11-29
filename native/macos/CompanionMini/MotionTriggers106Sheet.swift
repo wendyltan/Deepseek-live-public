@@ -60,6 +60,8 @@ struct MotionTriggers106Sheet:View {
     var sharedSelection:Binding<String>? = nil
     var sessionChanges:Binding<[String:String]?>? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.managementHostVisible) private var hostVisible
+    @State private var isPresentedInHierarchy = true
     @State private var motions=[R151Motion]()
     @State private var selectedID="m080"
     @State private var pending=[String:String]()
@@ -618,6 +620,7 @@ struct MotionTriggers106Sheet:View {
                maxHeight:embedded ? .infinity : nil,alignment:.topLeading)
         .background(Color(nsColor:.windowBackgroundColor))
         .onAppear{
+            isPresentedInHierarchy = true
             load()
             if let selected=sharedSelection?.wrappedValue,
                selected.range(of:#"^m[0-9]{3}$"#,options:.regularExpression) != nil {
@@ -627,11 +630,26 @@ struct MotionTriggers106Sheet:View {
                 pending=draft
             }
         }
+        .onDisappear {
+            isPresentedInHierarchy = false
+        }
         .onChange(of:selectedID){_,id in
             sharedSelection?.wrappedValue=id
         }
         .onChange(of:pending){_,draft in
             sessionChanges?.wrappedValue=draft
+        }
+        .onChange(of: hostVisible) { _, visible in
+            guard visible && isPresentedInHierarchy else { return }
+            let awaitingTapOrCommit = tapRemaining > 0 ||
+                awaitingAppliedCRC != nil ||
+                deviceNotice.contains("正在申请实体授权") ||
+                deviceNotice.contains("正在向设备提交") ||
+                deviceNotice.contains("正在核对NVS") ||
+                deviceNotice.contains("正在重新读取设备规则")
+            if awaitingTapOrCommit {
+                pollApplyState()
+            }
         }
         .safeAreaInset(edge:.top,spacing:0) {
             if authorizedRequestStarted != .distantPast &&
@@ -658,14 +676,19 @@ struct MotionTriggers106Sheet:View {
             }
         }
         .onReceive(Self.pollTimer){_ in
-            refresh()
-            refreshReadback()
-            refreshPhysicalLibrary()
+            guard hostVisible && isPresentedInHierarchy else { return }
+            pollApplyState()
         }
         .alert(actionAlertTitle,isPresented:$actionAlertOpen) {
             Button("知道了，去点击实体设备",role:.cancel){}
         } message: {
             Text(actionAlertMessage)
         }
+    }
+
+    private func pollApplyState() {
+        refresh()
+        refreshReadback()
+        refreshPhysicalLibrary()
     }
 }

@@ -10,11 +10,15 @@ from __future__ import annotations
 import statistics
 from app.r441_pcm_quality import summary
 from app.r526_buffered_voice_smoothing import audioop
+from app.voice_loudness_config import (
+    PEAK_LIMIT,
+    R503_MIN_ACTIVE_RMS as MIN_LEVEL,
+    R503_TURN_MAX_GAIN,
+    R503_TURN_MIN_GAIN,
+)
 
 RATE=24000
 BLOCK_BYTES=480  # 10ms
-PEAK_LIMIT=28000
-MIN_LEVEL=300
 
 def balance_buffered_r503_turn(pcm:bytes, spans:list[tuple[int,int]]) -> tuple[bytes,dict]:
     unchanged={'applied':0,'phrases_matched':0,'max_before_ratio_permille':1000,
@@ -47,10 +51,10 @@ def balance_buffered_r503_turn(pcm:bytes, spans:list[tuple[int,int]]) -> tuple[b
         if level<MIN_LEVEL:
             goals.append(1.)
             continue
-        ratio=max(.72,min(1.45,target/level))
+        ratio=max(R503_TURN_MIN_GAIN,min(R503_TURN_MAX_GAIN,target/level))
         if ratio>1.:
             ratio=min(ratio,PEAK_LIMIT/max(info.peak,1))
-        goals.append(min(1.45,max(.72,ratio)))
+        goals.append(min(R503_TURN_MAX_GAIN,max(R503_TURN_MIN_GAIN,ratio)))
     blocks=[]
     previous_gain=1.
     for source,gain in zip(pieces,goals):

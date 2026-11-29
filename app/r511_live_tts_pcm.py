@@ -11,15 +11,21 @@ import math
 import os
 import sys
 from app.r441_pcm_quality import summary
+from app.voice_loudness_config import (
+    D10_MAX_GAIN, D10_MIN_ACTIVE_RMS, D10_TARGET_RMS, HARD_PEAK_CEILING,
+    PCM_RAMP_MIN_ABS_SAMPLE, PEAK_KNEE, PEAK_SPAN,
+    R503_LONG_FIRST_MIN_GAIN, R503_LONG_LATER_MIN_GAIN,
+    R503_LONG_MAX_GAIN, R503_LONG_TARGET_RMS, R503_MIN_ACTIVE_RMS,
+    R503_SHORT_FIRST_MIN_GAIN, R503_SHORT_LATER_MIN_GAIN, R503_SHORT_MAX_GAIN,
+    R503_SHORT_TARGET_RMS, R503_TARGET_RMS_MAX, R503_TARGET_RMS_MIN,
+)
 
 SAMPLE_RATE=24000
-PEAK_KNEE=24500
-PEAK_SPAN=5000
 ENTRY_SAMPLES=840
 PHRASE_RAMP_SAMPLES=3600  # 150 ms, only when the new phrase gain changes
 
 class EarlyTurnPCM:
-    def __init__(self,*,target_rms=3400,max_gain=1.85,long_answer=False):
+    def __init__(self,*,target_rms=D10_TARGET_RMS,max_gain=D10_MAX_GAIN,long_answer=False):
         self.target_rms=target_rms
         self.max_gain=max_gain
         self.gain=None
@@ -33,14 +39,14 @@ class EarlyTurnPCM:
         self.previous_candidate_gain=1.0
         self.phrase_ramp_samples=0
         self.long_answer=bool(long_answer)
-        self.phrase_target_rms=4300 if long_answer else 4000
-        self.phrase_max_gain=3.0 if long_answer else 2.4
+        self.phrase_target_rms=R503_LONG_TARGET_RMS if long_answer else R503_SHORT_TARGET_RMS
+        self.phrase_max_gain=R503_LONG_MAX_GAIN if long_answer else R503_SHORT_MAX_GAIN
         try:
             override=float(os.environ.get("DAFEIYU_TTS_TARGET_RMS", ""))
         except ValueError:
             override=None
         if override is not None and math.isfinite(override):
-            self.phrase_target_rms=min(5200, max(2400, override))
+            self.phrase_target_rms=min(R503_TARGET_RMS_MAX, max(R503_TARGET_RMS_MIN, override))
     def process(self, pcm:bytes, *,phrase_index:int, candidate:bool=False)->bytes:
         if not isinstance(pcm,bytes) or not pcm or len(pcm)%2:
             raise ValueError('early_pcm_must_be_pcm16le')
@@ -58,10 +64,10 @@ class EarlyTurnPCM:
         inf=summary(pcm)
         # Establish the turn gain once from the first voiced audio chunk.
         # Silence does not decide the gain, and later chunks never pump it.
-        if self.gain is None and inf.active_rms>=150:
+        if self.gain is None and inf.active_rms>=D10_MIN_ACTIVE_RMS:
             self.gain=max(1.0,min(self.max_gain,self.target_rms/inf.active_rms))
         gain=self.gain or 1.0
-        if candidate and self.candidate_gain is None and inf.active_rms>=300:
+        if candidate and self.candidate_gain is None and inf.active_rms>=R503_MIN_ACTIVE_RMS:
             # R503 phrases are synthesized independently. A single turn-wide
             # gain lets a quiet later phrase stay quiet for its entire length.
             # Set one bounded gain per phrase, never chase individual chunks.
@@ -72,14 +78,17 @@ class EarlyTurnPCM:
             # across three phrases. Boost quiet phrases but also *reduce*
             # independently synthesized hot phrases; boost-only cannot
             # correct a phrase that is already 40% louder than the others.
-            floor=(0.9 if phrase_index==1 else 0.8) if self.long_answer else (1.35 if phrase_index==1 else 0.75)
+            if self.long_answer:
+                floor=R503_LONG_FIRST_MIN_GAIN if phrase_index==1 else R503_LONG_LATER_MIN_GAIN
+            else:
+                floor=R503_SHORT_FIRST_MIN_GAIN if phrase_index==1 else R503_SHORT_LATER_MIN_GAIN
             self.candidate_gain=max(floor,min(self.phrase_max_gain,
                                                self.phrase_target_rms/inf.active_rms))
         vals=array('h');vals.frombytes(pcm)
         if sys.byteorder!='little':vals.byteswap()
         for i,x in enumerate(vals):
             if self.gain is not None and self.global_onset_samples<ENTRY_SAMPLES:
-                if abs(x)>300:
+                if abs(x)>PCM_RAMP_MIN_ABS_SAMPLE:
                     self.global_onset_samples+=1
                 attack=min(1.,self.global_onset_samples/ENTRY_SAMPLES)
             else:
@@ -93,7 +102,7 @@ class EarlyTurnPCM:
                     effective=1.+(target-1.)*attack
                 else:
                     ramp_limit=ENTRY_SAMPLES if self.long_answer else PHRASE_RAMP_SAMPLES
-                    if abs(x)>300 and self.phrase_ramp_samples<ramp_limit:
+                    if abs(x)>PCM_RAMP_MIN_ABS_SAMPLE and self.phrase_ramp_samples<ramp_limit:
                         self.phrase_ramp_samples+=1
                     blend=min(1.,self.phrase_ramp_samples/ramp_limit)
                     effective=self.previous_candidate_gain+(target-self.previous_candidate_gain)*blend
@@ -106,7 +115,7 @@ class EarlyTurnPCM:
                 y=math.copysign(PEAK_KNEE+PEAK_SPAN*
                     math.tanh((abs(y)-PEAK_KNEE)/PEAK_SPAN),y)
                 self.limited_samples+=1
-            vals[i]=max(-30000,min(30000,round(y)))
+            vals[i]=max(-HARD_PEAK_CEILING,min(HARD_PEAK_CEILING,round(y)))
         self.phrase_samples+=len(vals)
         self.total_out+=len(pcm)
         self.peak=max(self.peak,max((abs(x) for x in vals),default=0))

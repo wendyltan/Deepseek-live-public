@@ -4,10 +4,18 @@ import SwiftUI
 // R212: local-only setting for the separate spoken-summary pipeline.
 // This file is independent of Taylor's screen/navigation redesign.
 struct VoicePreprocessorSettingsView: View {
+    private final class StatusStampBox {
+        var stamp: FileStamp? = nil
+        var obj: [String: Any]? = nil
+    }
+    private static let pollTimer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+    @Environment(\.managementHostVisible) private var hostVisible
     @State private var enabled = false
     @State private var supported = false
     @State private var loaded = false
     @State private var notice = ""
+    @State private var lastPreprocessorResult: String? = nil
+    @State private var statusStampBox = StatusStampBox()
     private let statusURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Deepseek-live/companion-native/status.json")
     private let configURL = FileManager.default.homeDirectoryForCurrentUser
@@ -23,9 +31,7 @@ struct VoicePreprocessorSettingsView: View {
                 }
             Text(supported ? "优先独立 DeepSeek Flash 精简长回复；原文留在近期对话。" : "独立 Flash 会话暂不可用；若已开启精简，失败时使用本地原文摘录，保留完整正文。")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
-            if let data=try? Data(contentsOf:statusURL),data.count<32768,
-               let obj=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
-               let result=obj["voice_preprocessor_last"] as? String {
+            if let result = lastPreprocessorResult {
                 Text(result=="applied" ? "上一条长回复：Flash 精简已成功" :
                      result=="local_digest" ? "上一条长回复：Flash 未成功，采用本地重点摘录" :
                      result=="fallback" ? "上一条长回复：Flash 未成功，保留原文" :
@@ -41,24 +47,48 @@ struct VoicePreprocessorSettingsView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear { load() }
-        .onReceive(Timer.publish(every: 3, on: .main, in: .common).autoconnect()) { _ in
+        .onChange(of: hostVisible) { _, visible in
+            if visible { verifyCapability() }
+        }
+        .onReceive(Self.pollTimer) { _ in
+            guard hostVisible else { return }
             verifyCapability()
         }
     }
 
     private func verifyCapability() {
-        guard let data=try? Data(contentsOf:statusURL),
-              data.count<=32768,
-              let obj=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
-              obj["session_verified"] as? Bool == true,
-              obj["voice_preprocessor_supported"] as? Bool == true,
-              let changed=obj["updated_at_unix"] as? Double,
-              Date().timeIntervalSince1970-changed < 15,
-              changed<=Date().timeIntervalSince1970+5 else {
-            supported=false
+        guard let stamp = FileStamp.read(atPath: statusURL.path),
+              stamp.size > 0 && stamp.size <= 32768 else {
+            statusStampBox.stamp = nil
+            statusStampBox.obj = nil
+            if supported { supported = false }
+            if lastPreprocessorResult != nil { lastPreprocessorResult = nil }
             return
         }
-        supported=true
+        let obj: [String: Any]
+        if stamp == statusStampBox.stamp, let cached = statusStampBox.obj {
+            obj = cached
+        } else {
+            guard let data = try? Data(contentsOf: statusURL),
+                  data.count <= 32768,
+                  let decoded = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                statusStampBox.stamp = nil
+                statusStampBox.obj = nil
+                if supported { supported = false }
+                if lastPreprocessorResult != nil { lastPreprocessorResult = nil }
+                return
+            }
+            statusStampBox.stamp = stamp
+            statusStampBox.obj = decoded
+            obj = decoded
+        }
+        let nextResult = obj["voice_preprocessor_last"] as? String
+        if lastPreprocessorResult != nextResult { lastPreprocessorResult = nextResult }
+        let now = Date().timeIntervalSince1970
+        let nextSupported = obj["session_verified"] as? Bool == true &&
+              obj["voice_preprocessor_supported"] as? Bool == true &&
+              (obj["updated_at_unix"] as? Double).map({ now - $0 < 15 && $0 <= now + 5 }) == true
+        if supported != nextSupported { supported = nextSupported }
     }
 
     private func load() {

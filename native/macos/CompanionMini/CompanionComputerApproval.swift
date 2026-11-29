@@ -6,7 +6,7 @@ import SwiftUI
 // R675: Native computer-use authorization from the ACTUAL DSH User Questions
 // waterfall. These are explicit human decisions, never ambient tool approval.
 // Polling is display-only; network credentials stay in the local Python proxy.
-struct R675ComputerQuestion:Decodable,Identifiable {
+struct R675ComputerQuestion:Decodable,Identifiable,Equatable {
     let task_id:String
     let request_id:String
     let question_id:String
@@ -27,6 +27,9 @@ final class R675ComputerQuestionModel:ObservableObject {
     private var lastPresentedQuestionID:String?=nil
     private var activeQuestionWindow:NSWindow?=nil
     private var pollingTimer:Timer?=nil
+    private var isRefreshing=false
+    private var requestGeneration:UInt64=0
+    private var pendingRefreshAfterFinish=false
     func startMonitoring(){
         guard pollingTimer == nil else {return}
         refresh()
@@ -91,26 +94,45 @@ final class R675ComputerQuestionModel:ObservableObject {
         }catch{return nil}
     }
     func refresh(){
-        guard !busy else{return}
-        busy=true
+        guard !busy else {
+            pendingRefreshAfterFinish=true
+            return
+        }
+        if isRefreshing {
+            pendingRefreshAfterFinish=true
+            return
+        }
+        isRefreshing=true
+        let generation=requestGeneration
         Task {
             let fresh=await Task.detached(priority:.utility) {
                 Self.send("status")
             }.value
-            busy=false
+            isRefreshing=false
+            let shouldFollowUp=pendingRefreshAfterFinish
+            pendingRefreshAfterFinish=false
+            guard generation == requestGeneration else {
+                if shouldFollowUp { refresh() }
+                return
+            }
             if let fresh,fresh.ok {
-                pending=fresh.pending
+                if pending != fresh.pending { pending=fresh.pending }
+                if !notice.isEmpty && fresh.pending == nil { notice="" }
                 reconcileWindow()
             } else {
                 // A transient status transport failure must not erase
                 // an already visible request and imply cancellation.
-                notice="当前无法核实授权状态；不会自动作出选择。"
+                let failMsg="当前无法核实授权状态；不会自动作出选择。"
+                if notice != failMsg { notice=failMsg }
             }
+            if shouldFollowUp { refresh() }
         }
     }
     func choose(_ choice:String){
         guard !busy,let q=pending,q.options.contains(choice) else{return}
         busy=true
+        requestGeneration &+= 1
+        pendingRefreshAfterFinish=false
         notice="正在把你的选择交给原生 DSH，等待实际任务回执。"
         let data=["task_id":q.task_id,"request_id":q.request_id,
                   "question_id":q.question_id,"choice":choice]
@@ -119,12 +141,17 @@ final class R675ComputerQuestionModel:ObservableObject {
                 Self.send("decide",payload:data)
             }.value
             busy=false
+            requestGeneration &+= 1
             notice=answer?.ok==true && answer?.submitted==true
                 ? "已提交本次人工选择；仍需等待原生工具确认结果。"
                 : "原生问题已结束或未收到确认，没有自动批准。"
             pending=nil
             reconcileWindow()
-            refresh()
+            if isRefreshing {
+                pendingRefreshAfterFinish=true
+            } else {
+                refresh()
+            }
         }
     }
 }

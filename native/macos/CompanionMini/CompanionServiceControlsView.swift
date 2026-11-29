@@ -3,7 +3,7 @@ import AppKit
 import Combine
 import SwiftUI
 
-private struct R459ServiceState: Decodable {
+private struct R459ServiceState: Decodable, Equatable {
     let enabled:Bool
     let loaded:Bool
     let running:Bool
@@ -18,6 +18,8 @@ private struct R459SwitchReceipt: Decodable {
 // R459 service switches represent actual persisted launchctl decisions.
 // Never fabricate a DSH/tts power toggle: those are shared backends.
 struct CompanionServiceControlsView: View {
+    private static let pollTimer = Timer.publish(every:5,on:.main,in:.common).autoconnect()
+    @Environment(\.managementHostVisible) private var hostVisible
     @ObservedObject var store:CompanionStore
     var compact:Bool = false
     @State private var wirelessBusy=false
@@ -27,9 +29,14 @@ struct CompanionServiceControlsView: View {
     @State private var showTurnOff=false
     @State private var notice=""
 
-    private func refreshWirelessBusy() {
+    private func refreshWirelessBusy(force:Bool = false) {
         let status=VerifiedWiFiGateway.read()
-        wirelessBusy=status?.active_devices == 1 || status?.pending_dsh_jobs == 1
+        if force {
+            wirelessBusy=status?.active_devices == 1 || status?.pending_dsh_jobs == 1
+            return
+        }
+        let nextBusy=status?.active_devices == 1 || status?.pending_dsh_jobs == 1
+        if wirelessBusy != nextBusy { wirelessBusy=nextBusy }
     }
 
     private nonisolated static func manager(_ args:[String]) -> R459SwitchReceipt? {
@@ -59,10 +66,11 @@ struct CompanionServiceControlsView: View {
                 guard applying==nil else{return}
                 if let receipt,receipt.schema==1,receipt.ok,
                    let result=receipt.services {
-                    services=result
+                    if services != result { services=result }
                 } else {
-                    services=[:]
-                    notice="无法读取 Mac 服务开关的真实状态。"
+                    if !services.isEmpty { services=[:] }
+                    let errMsg="无法读取 Mac 服务开关的真实状态。"
+                    if notice != errMsg { notice=errMsg }
                 }
             }
         }
@@ -232,8 +240,15 @@ struct CompanionServiceControlsView: View {
                  "关闭后Mac不会自动在USB与Wi-Fi之间切换；不会中断正在进行的对话，繁忙时操作会被拒绝。" :
                  "关闭USB语音后台后无法使用USB录音与播报，重新打开开关可恢复。Wi-Fi通话中不能关闭。")
         }
-        .onAppear {refreshWirelessBusy();refreshServices()}
-        .onReceive(Timer.publish(every:5,on:.main,in:.common).autoconnect()) { _ in
+        .onAppear {refreshWirelessBusy(force:true);refreshServices()}
+        .onChange(of:hostVisible) { _,visible in
+            if visible {
+                refreshWirelessBusy()
+                refreshServices()
+            }
+        }
+        .onReceive(Self.pollTimer) { _ in
+            guard hostVisible else { return }
             refreshWirelessBusy()
             refreshServices()
         }

@@ -63,9 +63,23 @@ struct CompanionManagementCenter: View {
     // temporarily omits current_task_id during polling/recomposition.
     @State var carriedTask:(String,[String])?=nil
     @State private var carriedTaskID:String?=nil
+    @ObservedObject private var windowState = ManagementWindowState.shared
     @StateObject var computerApproval=R675ComputerQuestionModel.shared
     @StateObject var contextSummary=R678ContextSummaryModel.shared
-    @State private var lastContextRefresh=Date.distantPast
+    private final class RefreshClock {
+        var lastContextRefresh = Date.distantPast
+    }
+    private final class PendingCountCache {
+        var stamp: FileStamp? = nil
+        var timestamps: [Double] = []
+    }
+    private static let pendingCountCacheLock = NSLock()
+    private static let pendingCountCache = PendingCountCache()
+    private static let taskPollTimer = Timer.publish(every:0.6,on:.main,in:.common).autoconnect()
+    private static let statusPollTimer = Timer.publish(every:4,on:.main,in:.common).autoconnect()
+
+    @State private var refreshClock=RefreshClock()
+    @State private var previewHeight:CGFloat = 340
     @State var replyComparison:R499ReplyComparison?=nil
     // A completed turn keeps its verified spoken script after the receipt
     // changes to the next turn or a transient snapshot read fails.
@@ -73,8 +87,8 @@ struct CompanionManagementCenter: View {
     @State var spokenByID:[String:String]=[:]
     @State var ambiguousOriginals:Set<String>=[]
     @State var spokenSessionID:String?=nil
-    @State private var r634HistoryStamp:String?=nil
-    @State private var r634ComparisonStamp:String?=nil
+    @State private var r634HistoryStamp:FileStamp?=nil
+    @State private var r634ComparisonStamp:FileStamp?=nil
 
     private static let settledTaskPhases:Set<String>=[
         "idle","voice_generating","speaking","error"
@@ -86,23 +100,12 @@ struct CompanionManagementCenter: View {
     }
 
     private static func trustedReadOnlyStamp(_ name:String,
-                                             maxSize:Int)->String? {
+                                             maxSize:Int)->FileStamp? {
         let url=FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Deepseek-live/companion-native/")
             .appendingPathComponent(name)
-        guard let attrs=try? FileManager.default.attributesOfItem(atPath:url.path),
-              attrs[.type] as? FileAttributeType == .typeRegular,
-              let mode=attrs[.posixPermissions] as? NSNumber,
-              mode.intValue & 0o077 == 0,
-              let owner=attrs[.ownerAccountID] as? NSNumber,
-              owner.intValue == Int(getuid()),
-              let size=attrs[.size] as? NSNumber,
-              size.intValue>20 && size.intValue<=maxSize,
-              let date=attrs[.modificationDate] as? Date,
-              let flags=try? url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey]),
-              flags.isRegularFile==true && flags.isSymbolicLink != true
-        else {return nil}
-        return "\(date.timeIntervalSince1970):\(size.intValue)"
+        return FileStamp.readTrustedPrivate(
+            atPath: url.path, minSize: 21, maxSize: Int64(maxSize))
     }
 
     private func refreshReplyComparison() {
@@ -148,7 +151,7 @@ struct CompanionManagementCenter: View {
             "reply-speech-comparison-v1.json",maxSize:48_000)
         if let stamp=comparisonStamp,stamp != r634ComparisonStamp,
            let record=R499ComparisonReader.read(for:sid) {
-            replyComparison=record
+            if replyComparison != record { replyComparison=record }
             if record.tts_generated,let id=record.speech_id,
                spokenByID[id] != record.spoken_text {
                 spokenByID[id]=record.spoken_text
@@ -199,18 +202,43 @@ struct CompanionManagementCenter: View {
     private static func trustedPendingCount() -> Int {
         let url=FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Deepseek-live/companion-native/voice-memory-candidates.json")
-        guard let attrs=try? FileManager.default.attributesOfItem(atPath:url.path),
-              (attrs[.type] as? FileAttributeType) == .typeRegular,
-              (((attrs[.posixPermissions] as? NSNumber)?.intValue ?? 1) & 0o077) == 0,
-              ((attrs[.size] as? NSNumber)?.intValue ?? 32769) <= 32768,
-              let raw=try? Data(contentsOf:url),
-              let obj=try? JSONSerialization.jsonObject(with:raw) as? [String:Any],
-              obj["schema"] as? Int == 1,let rows=obj["items"] as? [[String:Any]],
-              rows.count <= 24 else {return 0}
+        guard let stamp = FileStamp.readTrustedPrivate(
+            atPath: url.path, minSize: 0, maxSize: 32768) else {
+            pendingCountCacheLock.lock()
+            pendingCountCache.stamp=nil
+            pendingCountCache.timestamps=[]
+            pendingCountCacheLock.unlock()
+            return 0
+        }
+        let timestamps:[Double]? = {
+            pendingCountCacheLock.lock()
+            defer { pendingCountCacheLock.unlock() }
+            return pendingCountCache.stamp == stamp ? pendingCountCache.timestamps : nil
+        }()
+        let resolvedTimestamps:[Double]
+        if let cached=timestamps {
+            resolvedTimestamps=cached
+        } else {
+            guard let raw=try? Data(contentsOf:url),
+                  let obj=try? JSONSerialization.jsonObject(with:raw) as? [String:Any],
+                  obj["schema"] as? Int == 1,let rows=obj["items"] as? [[String:Any]],
+                  rows.count <= 24 else {
+                pendingCountCacheLock.lock()
+                pendingCountCache.stamp=nil
+                pendingCountCache.timestamps=[]
+                pendingCountCacheLock.unlock()
+                return 0
+            }
+            let parsed=rows.compactMap { $0["created_at"] as? Double }
+            pendingCountCacheLock.lock()
+            pendingCountCache.stamp=stamp
+            pendingCountCache.timestamps=parsed
+            pendingCountCacheLock.unlock()
+            resolvedTimestamps=parsed
+        }
         let now=Date().timeIntervalSince1970
-        return rows.filter { row in
-            guard let stamp=row["created_at"] as? Double else {return false}
-            return now-stamp >= -5 && now-stamp <= 14*86400
+        return resolvedTimestamps.filter { stamp in
+            now-stamp >= -5 && now-stamp <= 14*86400
         }.count
     }
 
@@ -338,16 +366,35 @@ struct CompanionManagementCenter: View {
             .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
             .background(Color(nsColor:.windowBackgroundColor))
         }
+        .environment(\.managementHostVisible, windowState.isVisible)
         .frame(minWidth:920,minHeight:720)
         .onAppear {
             wifiStatus=VerifiedWiFiGateway.read()
             pendingMemorySuggestions=Self.trustedPendingCount()
             computerApproval.refresh()
             contextSummary.refresh()
-            lastContextRefresh=Date()
+            refreshClock.lastContextRefresh=Date()
             refreshReplyComparison()
         }
-        .onReceive(Timer.publish(every:0.6,on:.main,in:.common).autoconnect()) { _ in
+        .onChange(of: windowState.isVisible) { _, visible in
+            guard visible else { return }
+            let latest = VerifiedWiFiGateway.read()
+            if let before = wifiStatus, let next = latest {
+                if !before.sameVisibleStatus(as: next) { wifiStatus = next }
+            } else if (wifiStatus == nil) != (latest == nil) {
+                wifiStatus = latest
+            }
+            let count = Self.trustedPendingCount()
+            if pendingMemorySuggestions != count { pendingMemorySuggestions = count }
+            computerApproval.refresh()
+            if navigation.section == .conversations {
+                refreshReplyComparison()
+                contextSummary.refresh()
+                refreshClock.lastContextRefresh = Date()
+            }
+        }
+        .onReceive(Self.taskPollTimer) { _ in
+            guard windowState.isVisible else { return }
             // An incomplete projector revision may momentarily hide a live
             // CUA stage. Do not flash the progress bubble away between reads.
             // Clear only on a verified terminal/idle state of this Session.
@@ -356,19 +403,22 @@ struct CompanionManagementCenter: View {
                 if tid == carriedTaskID,let previous=carriedTask {
                     var lines=previous.1
                     for item in live.1 where !lines.contains(item) {lines.append(item)}
-                    carriedTask=(live.0,Array(lines.suffix(8)))
+                    let nextLines=Array(lines.suffix(8))
+                    if previous.0 != live.0 || previous.1 != nextLines {
+                        carriedTask=(live.0,nextLines)
+                    }
                 } else {
                     carriedTaskID=tid
                     carriedTask=live
                 }
             } else if !Self.shouldRetainCarriedTask(snapshot:store.snapshot) {
-                carriedTaskID=nil
-                carriedTask=nil
+                if carriedTaskID != nil { carriedTaskID=nil }
+                if carriedTask != nil { carriedTask=nil }
             }
             if navigation.section == .conversations {
                 refreshReplyComparison()
-                if Date().timeIntervalSince(lastContextRefresh)>9 {
-                    lastContextRefresh=Date()
+                if Date().timeIntervalSince(refreshClock.lastContextRefresh)>9 {
+                    refreshClock.lastContextRefresh=Date()
                     contextSummary.refresh()
                 }
             }
@@ -377,13 +427,11 @@ struct CompanionManagementCenter: View {
             if section == .conversations {
                 refreshReplyComparison()
                 contextSummary.refresh()
-                lastContextRefresh=Date()
+                refreshClock.lastContextRefresh=Date()
             }
         }
-        .onReceive(Timer.publish(every:2,on:.main,in:.common).autoconnect()) { _ in
-            computerApproval.refresh()
-        }
-        .onReceive(Timer.publish(every:4,on:.main,in:.common).autoconnect()) { _ in
+        .onReceive(Self.statusPollTimer) { _ in
+            guard windowState.isVisible else { return }
             let latest=VerifiedWiFiGateway.read()
             if let before=wifiStatus,let next=latest {
                 if !before.sameVisibleStatus(as:next) {wifiStatus=next}
@@ -404,9 +452,15 @@ struct CompanionManagementCenter: View {
         }
     }
 
+    private func updatePreviewHeight(_ containerHeight: CGFloat) {
+        let clamped=min(380,max(300,(containerHeight*0.48).rounded()))
+        if abs(clamped-previewHeight) >= 2 {
+            previewHeight=clamped
+        }
+    }
+
     private var overview:some View {
-        GeometryReader { window in
-            ScrollView {
+        ScrollView {
                 VStack(alignment:.leading,spacing:24) {
                     HStack(alignment:.center) {
                         VStack(alignment:.leading,spacing:6) {
@@ -456,7 +510,7 @@ struct CompanionManagementCenter: View {
                                 PrivateMotionPlayer(url:gif)
                                     .id(id)
                                     .frame(maxWidth:.infinity)
-                                    .frame(height:min(380,max(300,window.size.height*0.48)))
+                                    .frame(height:previewHeight)
                                     .background(Color.accentColor.opacity(0.045))
                                     .clipShape(RoundedRectangle(cornerRadius:12))
                             } else {
@@ -467,7 +521,7 @@ struct CompanionManagementCenter: View {
                                         ? "请检查本机预览素材是否就绪"
                                         : "设备发送下一次可信首帧回执后会显示"))
                                     .frame(maxWidth:.infinity)
-                                    .frame(height:min(380,max(300,window.size.height*0.48)))
+                                    .frame(height:previewHeight)
                                     .background(Color.accentColor.opacity(0.045),
                                                 in:RoundedRectangle(cornerRadius:12))
                             }
@@ -545,10 +599,17 @@ struct CompanionManagementCenter: View {
                     Spacer(minLength:0)
                 }
                 .padding(28)
-                .frame(maxWidth:.infinity,
-                       minHeight:max(490,window.size.height-12),alignment:.topLeading)
-            }
+                .frame(maxWidth:.infinity,alignment:.topLeading)
         }
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { updatePreviewHeight(proxy.size.height) }
+                    .onChange(of:proxy.size.height) { _,nextHeight in
+                        updatePreviewHeight(nextHeight)
+                    }
+            }
+        )
     }
 
     private var animations:some View {

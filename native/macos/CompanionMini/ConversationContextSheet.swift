@@ -4,7 +4,7 @@
 import AppKit
 import SwiftUI
 
-struct R677ContextStatus:Decodable {
+struct R677ContextStatus:Decodable, Equatable {
     let ok:Bool
     let current_session:String?
     let current_session_label:String?
@@ -249,7 +249,9 @@ final class R678ContextSummaryModel:ObservableObject {
                     .flatMap{try? JSONDecoder().decode(R677ContextStatus.self,from:$0)}
             }.value
             loading=false
-            if let result,result.ok {info=result}
+            if let result,result.ok {
+                if info != result { info=result }
+            }
         }
     }
 }

@@ -10,16 +10,20 @@ from __future__ import annotations
 
 import statistics
 from app.r441_pcm_quality import summary
+from app.voice_loudness_config import (
+    PEAK_LIMIT as PEAK_CEILING,
+    R503_FADE_MIN_GAIN as MIN_GAIN,
+    R503_FADE_TARGET_RMS_MAX,
+    R503_FADE_TARGET_RMS_MIN,
+    R503_FADE_VOICE_MIN as VOICE_MIN,
+    R503_RECOVERY_MAX_BOOST as MAX_BOOST,
+)
 
 SAMPLE_RATE = 24000
 WINDOW_MS = 2000
 WINDOW_BYTES = WINDOW_MS * 48
 BLOCK_MS = 10
 BLOCK_BYTES = BLOCK_MS * 48
-MAX_BOOST = 1.65
-MIN_GAIN = 0.78
-VOICE_MIN = 450
-PEAK_CEILING = 28000
 
 
 def stabilize_fading_r503(pcm:bytes, *, phrase_index:int) -> tuple[bytes,dict[str,int]]:
@@ -51,7 +55,7 @@ def stabilize_fading_r503(pcm:bytes, *, phrase_index:int) -> tuple[bytes,dict[st
     unchanged.update(early_rms=early,late_rms=late)
     # Do not flatten intentional natural intonation or stable source audio.
     if late*100>=early*70:return pcm,unchanged
-    target=min(4350,max(3200,round(early*.95)))
+    target=min(R503_FADE_TARGET_RMS_MAX,max(R503_FADE_TARGET_RMS_MIN,round(early*.95)))
     gains=[]
     for j,level in enumerate(voiced):
         if level<=0:

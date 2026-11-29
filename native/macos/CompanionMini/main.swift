@@ -142,11 +142,27 @@ private struct CompanionMiniView: View {
     @State private var pendingSheetNavigation: String? = nil
     @State private var compactWindow = false
     @State private var verifiedWiFi:VerifiedWiFiGateway? = nil
+    @ObservedObject private var floatingWindowState = CompanionFloatingWindowState.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("dafeiyu.r32.idleSeconds") private var idleSeconds = 90
+    private final class IdleDanceTracker {
+        var lastIdleDance = Date()
+        var wasIdle = false
+    }
+    private static let statusTimer = Timer.publish(every: 1, on: .main, in:.common).autoconnect()
+    private static let historyRefreshTimer = Timer.publish(every:0.6,on:.main,in:.common).autoconnect()
     @State private var localReaction: String? = nil
     @State private var reactionIndex = 0
-    @State private var lastIdleDance = Date()
+    @State private var idleTracker = IdleDanceTracker()
+
+    private func syncFloatingGatewayStatus() {
+        let latestWiFi = VerifiedWiFiGateway.read()
+        if let previous = verifiedWiFi, let latest = latestWiFi {
+            if !previous.sameVisibleStatus(as: latest) { verifiedWiFi = latest }
+        } else if (verifiedWiFi == nil) != (latestWiFi == nil) {
+            verifiedWiFi = latestWiFi
+        }
+    }
 
     private let size: CGFloat = 480
     // AppKit indexed GIF is color-converted ~2-3 RGB units darker than a
@@ -185,7 +201,7 @@ private struct CompanionMiniView: View {
         let next = allowed[reactionIndex % allowed.count]
         reactionIndex += 1
         localReaction = next
-        lastIdleDance = Date()
+        idleTracker.lastIdleDance = Date()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.7) {
             if localReaction == next { localReaction = nil }
         }
@@ -366,28 +382,39 @@ private struct CompanionMiniView: View {
             panel.setFrame(NSRect(x:current.minX,y:current.maxY-height,
                                   width:496,height:height),display:true,animate:!reduceMotion)
         }
-        .onAppear { verifiedWiFi=VerifiedWiFiGateway.read() }
-        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { now in
-            let latestWiFi=VerifiedWiFiGateway.read()
-            if let previous=verifiedWiFi,let latest=latestWiFi {
-                if !previous.sameVisibleStatus(as:latest) {
-                    verifiedWiFi=latest
-                }
-            } else if (verifiedWiFi == nil) != (latestWiFi == nil) {
-                verifiedWiFi=latestWiFi
+        .onAppear {
+            syncFloatingGatewayStatus()
+        }
+        .onChange(of: floatingWindowState.isVisible) { _, visible in
+            if visible {
+                syncFloatingGatewayStatus()
+                idleTracker.wasIdle = false
+                idleTracker.lastIdleDance = Date()
             }
+        }
+        .onReceive(Self.statusTimer) { now in
+            guard floatingWindowState.isVisible else { return }
+            syncFloatingGatewayStatus()
             guard !reduceMotion, idleSeconds > 0, store.snapshot?.phase == "idle" else {
-                lastIdleDance = now
+                if idleTracker.wasIdle {
+                    idleTracker.wasIdle = false
+                    idleTracker.lastIdleDance = now
+                }
                 return
             }
-            if now.timeIntervalSince(lastIdleDance) >= Double(idleSeconds) {
+            if !idleTracker.wasIdle {
+                idleTracker.wasIdle = true
+                idleTracker.lastIdleDance = now
+                return
+            }
+            if now.timeIntervalSince(idleTracker.lastIdleDance) >= Double(idleSeconds) {
                 localTouchMotion()
             }
         }
         .sheet(isPresented:$showVoice) { voiceSheet }
         .sheet(isPresented:$showHistory) {
             historySheet
-                .onReceive(Timer.publish(every:0.6,on:.main,in:.common).autoconnect()) { _ in
+                .onReceive(Self.historyRefreshTimer) { _ in
                     // One lightweight same-session read while visible. Never
                     // triggers TTS, playback or DSH calls.
                     spokenHistoryRefreshTick &+= 1
@@ -584,6 +611,7 @@ final class CompanionMiniApplication: NSObject, NSApplicationDelegate, NSWindowD
         openManagementCenter(section:.animations)
     }
     @objc private func openCompanionMenu(_ sender:Any?) {
+        CompanionFloatingWindowState.shared.isVisible = true
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps:true)
     }
@@ -593,6 +621,7 @@ final class CompanionMiniApplication: NSObject, NSApplicationDelegate, NSWindowD
             active.performClose(sender)
         } else if active === window {
             active.orderOut(nil)
+            CompanionFloatingWindowState.shared.isVisible = false
         }
     }
     @objc private func minimizeActiveWindow(_ sender:Any?) {
@@ -623,12 +652,35 @@ final class CompanionMiniApplication: NSObject, NSApplicationDelegate, NSWindowD
         // Do not let the always-on-top pet obscure the management workspace.
         // Closing this normal window returns to the original floating pet.
         window?.orderOut(nil)
+        CompanionFloatingWindowState.shared.isVisible = false
+        ManagementWindowState.shared.isVisible = true
         managementWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps:true)
     }
     func windowWillClose(_ notification:Notification) {
         guard let closing=notification.object as? NSWindow else{return}
-        if closing === managementWindow { window?.orderFrontRegardless() }
+        if closing === managementWindow {
+            ManagementWindowState.shared.isVisible = false
+            CompanionFloatingWindowState.shared.isVisible = true
+            window?.orderFrontRegardless()
+        } else if closing === window {
+            CompanionFloatingWindowState.shared.isVisible = false
+        }
+    }
+    func windowDidMiniaturize(_ notification:Notification) {
+        guard let target=notification.object as? NSWindow,
+              target === managementWindow else { return }
+        ManagementWindowState.shared.isVisible = false
+    }
+    func windowDidDeminiaturize(_ notification:Notification) {
+        guard let target=notification.object as? NSWindow,
+              target === managementWindow else { return }
+        ManagementWindowState.shared.isVisible = true
+    }
+    func windowDidBecomeKey(_ notification:Notification) {
+        guard let target=notification.object as? NSWindow,
+              target === managementWindow else { return }
+        ManagementWindowState.shared.isVisible = true
     }
     private func configureMainMenu() {
         let top=NSMenu()
@@ -696,6 +748,7 @@ final class CompanionMiniApplication: NSObject, NSApplicationDelegate, NSWindowD
             openManagement:{[weak self] in self?.openManagementCenter()}))
         panel.center()
         panel.orderFrontRegardless()
+        CompanionFloatingWindowState.shared.isVisible = true
         window = panel
         // The UI attaches to an already verified session in CompanionStore.init.
         // If the user intentionally stopped/unloaded the voice LaunchAgent,
@@ -713,6 +766,7 @@ final class CompanionMiniApplication: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        CompanionFloatingWindowState.shared.isVisible = true
         window?.makeKeyAndOrderFront(nil)
         return true
     }

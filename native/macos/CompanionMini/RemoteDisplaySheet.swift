@@ -7,6 +7,7 @@ import SwiftUI
 struct RemoteDisplaySheet: View {
     @ObservedObject var store: CompanionStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.managementHostVisible) private var hostVisible
     @State private var feedback = ""
     @State private var monitorTask: Process?
     @State private var screenshot: NSImage?
@@ -15,6 +16,11 @@ struct RemoteDisplaySheet: View {
     @State private var screenshotPath = ""
     @State private var frameCount = 0
     @State private var autoSnapshots = false
+    private final class PixelStampBox {
+        var stamp: FileStamp? = nil
+    }
+    private static let pollTimer = Timer.publish(every:1.5,on:.main,in:.common).autoconnect()
+    @State private var pixelStampBox = PixelStampBox()
     @State private var lastAutoRequestAt = Date.distantPast
 
     private var dir: URL {
@@ -44,6 +50,11 @@ struct RemoteDisplaySheet: View {
     private func refreshPixels() {
         let metadata=dir.appendingPathComponent("esp32-rendered-screen.json")
         let file=dir.appendingPathComponent("esp32-rendered-screen.png")
+        guard let stampKey=FileStamp.read(atPath:metadata.path) else {
+            pixelStampBox.stamp=nil
+            return
+        }
+        if pixelStampBox.stamp == stampKey { return }
         guard let raw=try? Data(contentsOf:metadata),raw.count<4096,
               let dict=try? JSONSerialization.jsonObject(with:raw) as? [String:Any],
               dict["source"] as? String == "physical_esp32_lvgl_snapshot_over_usb",
@@ -57,6 +68,7 @@ struct RemoteDisplaySheet: View {
               let crc=dict["crc32"] as? String,crc.count==8,
               let image=NSImage(contentsOf:file),
               image.size.width>=480 && image.size.height>=480 else {return}
+        pixelStampBox.stamp=stampKey
         let stamp=Date(timeIntervalSince1970:seconds)
         if screenshotTime != stamp {
             screenshot=image
@@ -268,7 +280,8 @@ struct RemoteDisplaySheet: View {
         .frame(width:900,height:565)
         .onAppear{refreshPixels()}
         .onDisappear{autoSnapshots=false}
-        .onReceive(Timer.publish(every:1.5,on:.main,in:.common).autoconnect()) { _ in
+        .onReceive(Self.pollTimer) { _ in
+            guard hostVisible else { return }
             refreshPixels()
             pollSafeSnapshot()
         }

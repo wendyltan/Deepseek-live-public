@@ -32,9 +32,18 @@ final class CompanionStore: ObservableObject {
     // R634: the archive may be polled repeatedly while the user interacts;
     // identical read-only bytes must never invalidate SwiftUI's full layout.
     private var lastVerifiedHistoryBytes: Data? = nil
+    private var lastHistorySessionID: String? = nil
+    private var lastHistoryStamp: FileStamp? = nil
     private var lastSnapshotBytes: Data? = nil
-    private static let historyURL:URL = FileManager.default.homeDirectoryForCurrentUser
+    private var lastSnapshotStamp: FileStamp? = nil
+    private var lastParsedSnapshot: CompanionSnapshot? = nil
+    private var lastDeviceLinkStamp: FileStamp? = nil
+    private let enableBackgroundSideEffects: Bool
+    static var historyURLOverride: URL? = nil
+    static var deviceLinkURLOverride: URL? = nil
+    private static let defaultHistoryURL:URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Deepseek-live/companion-native/conversation-history-v3.json")
+    private static var historyURL: URL { historyURLOverride ?? defaultHistoryURL }
 
     private func reloadVerifiedHistory(_ sid:String,now:TimeInterval){
         if now-lastHistoryReadAt<1.2{return}
@@ -48,7 +57,9 @@ final class CompanionStore: ObservableObject {
               owner.intValue == Int(getuid()),
               let bytes=attrs[.size] as? NSNumber,
               bytes.intValue > 20 && bytes.intValue <= 220_000,
-              let raw=try? Data(contentsOf:url),
+              let stamp=FileStamp.read(atPath:url.path) else { return }
+        if lastHistorySessionID == sid && stamp == lastHistoryStamp && lastVerifiedHistoryBytes != nil { return }
+        guard let raw=try? Data(contentsOf:url),
               raw != lastVerifiedHistoryBytes,
               let archive=try? JSONDecoder().decode(VerifiedConversationArchive.self,from:raw),
               archive.schema==3, archive.session_verified,
@@ -56,7 +67,9 @@ final class CompanionStore: ObservableObject {
               archive.turns.allSatisfy({$0.user.count<=400 && $0.assistant.count<=900 &&
                 ["model","preset","memory","clock","weather","weather_unavailable","failed"].contains($0.origin) &&
                 ($0.progress ?? []).count<=8 && ($0.progress ?? []).allSatisfy({$0.count<=100})})
-        else{return}
+        else { return }
+        lastHistorySessionID=sid
+        lastHistoryStamp=stamp
         lastVerifiedHistoryBytes=raw
         lastVerifiedPreview=archive.turns
     }
@@ -89,13 +102,17 @@ final class CompanionStore: ObservableObject {
 
     // Future trusted bridge adapter writes atomic snapshots here. The mini app
     // never writes this file or infers model/source from plain response content.
-    static let snapshotURL: URL = {
+    static var snapshotURLOverride: URL? = nil
+    private static let defaultSnapshotURL: URL = {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Deepseek-live/companion-native/status.json")
     }()
+    static var snapshotURL: URL { snapshotURLOverride ?? defaultSnapshotURL }
 
-    init() {
+    init(enableBackgroundSideEffects: Bool = true) {
+        self.enableBackgroundSideEffects = enableBackgroundSideEffects
         refresh()
+        guard enableBackgroundSideEffects else { return }
         // Dynamic, read-only attach comes from the same-session verified link
         // and snapshot; a previously running R29 agent is never kickstarted
         // merely because the UI opens.
@@ -125,10 +142,10 @@ final class CompanionStore: ObservableObject {
     }
 
     private func receiveTTSHealth(_ healthy:Bool) {
-        localTTSReady=healthy
+        if localTTSReady != healthy { localTTSReady=healthy }
     }
     private func receiveVoiceDiagnostic(_ diagnosis:String) {
-        connectionDiagnostic=diagnosis
+        if connectionDiagnostic != diagnosis { connectionDiagnostic=diagnosis }
     }
     private func applyServiceStatus(_ state:CompanionServiceStatus?) {
         guard let state else {
@@ -186,6 +203,8 @@ final class CompanionStore: ObservableObject {
             now - lastTrustedSnapshotAt > transientReadGraceSeconds {
             if snapshot != nil { snapshot = nil }
             lastSnapshotBytes = nil
+            lastSnapshotStamp = nil
+            lastParsedSnapshot = nil
         }
     }
 
@@ -194,51 +213,53 @@ final class CompanionStore: ObservableObject {
         // Human-readable local process diagnostics are separate from trusted
         // DSH session receipts. Never imply that a USB cable equals a bind.
         let now = Date().timeIntervalSince1970
-        if now >= nextServiceCheck {
-            nextServiceCheck=now+12
-            if !connecting {
-                Task.detached(priority:.utility) { [weak self] in
-                    let result=Self.runConnectionManager("status")
-                    await self?.receiveServiceStatus(result.2)
-                }
-            }
-        }
-        // R317: bounded cold-login retry for late-mounted ExtSSD / DSH.
-        // Status remains authoritative; no model turn or unsolicited mic ARM.
-        if now >= nextStartupRetry && startupRetries<4 &&
-           !connecting && !bothVerified && ESPUSBSerialPresence.detected {
-            let exclusive=FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Application Support/Deepseek-live/companion-native/sd-install-exclusive.json")
-            nextStartupRetry=now+35
-            startupRetries+=1
-            let wireless=VerifiedWiFiGateway.read()
-            if !FileManager.default.fileExists(atPath:exclusive.path) &&
-                wireless?.active_devices != 1 && wireless?.pending_dsh_jobs != 1 {
-                connectSession()
-            }
-        }
-        if now >= nextTTSCheck {
-            nextTTSCheck = now + 8
-            Task.detached(priority:.utility) { [weak self] in
-                var ready = false
-                for candidate in ["http://127.0.0.1:8906/health", "http://127.0.0.1:8907/health"] {
-                    guard !ready, let url=URL(string:candidate) else { continue }
-                    var request=URLRequest(url:url)
-                    request.timeoutInterval=2
-                    if let (data,_) = try? await URLSession.shared.data(for:request),
-                       let json=try? JSONSerialization.jsonObject(with:data) as? [String:Any] {
-                        ready=(json["ready"] as? Bool == true) &&
-                              (json["error"] == nil || json["error"] is NSNull)
+        if enableBackgroundSideEffects {
+            if now >= nextServiceCheck {
+                nextServiceCheck=now+12
+                if !connecting {
+                    Task.detached(priority:.utility) { [weak self] in
+                        let result=Self.runConnectionManager("status")
+                        await self?.receiveServiceStatus(result.2)
                     }
                 }
-                await self?.receiveTTSHealth(ready)
             }
-        }
-        if now >= nextDiagnosticCheck {
-            nextDiagnosticCheck = now + 12
-            Task.detached(priority:.utility) { [weak self] in
-                let diagnosis=Self.backgroundVoiceDiagnostic()
-                await self?.receiveVoiceDiagnostic(diagnosis)
+            // R317: bounded cold-login retry for late-mounted ExtSSD / DSH.
+            // Status remains authoritative; no model turn or unsolicited mic ARM.
+            if now >= nextStartupRetry && startupRetries<4 &&
+               !connecting && !bothVerified && ESPUSBSerialPresence.detected {
+                let exclusive=FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Library/Application Support/Deepseek-live/companion-native/sd-install-exclusive.json")
+                nextStartupRetry=now+35
+                startupRetries+=1
+                let wireless=VerifiedWiFiGateway.read()
+                if !FileManager.default.fileExists(atPath:exclusive.path) &&
+                    wireless?.active_devices != 1 && wireless?.pending_dsh_jobs != 1 {
+                    connectSession()
+                }
+            }
+            if now >= nextTTSCheck {
+                nextTTSCheck = now + 8
+                Task.detached(priority:.utility) { [weak self] in
+                    var ready = false
+                    for candidate in ["http://127.0.0.1:8906/health", "http://127.0.0.1:8907/health"] {
+                        guard !ready, let url=URL(string:candidate) else { continue }
+                        var request=URLRequest(url:url)
+                        request.timeoutInterval=2
+                        if let (data,_) = try? await URLSession.shared.data(for:request),
+                           let json=try? JSONSerialization.jsonObject(with:data) as? [String:Any] {
+                            ready=(json["ready"] as? Bool == true) &&
+                                  (json["error"] == nil || json["error"] is NSNull)
+                        }
+                    }
+                    await self?.receiveTTSHealth(ready)
+                }
+            }
+            if now >= nextDiagnosticCheck {
+                nextDiagnosticCheck = now + 12
+                Task.detached(priority:.utility) { [weak self] in
+                    let diagnosis=Self.backgroundVoiceDiagnostic()
+                    await self?.receiveVoiceDiagnostic(diagnosis)
+                }
             }
         }
         let url = Self.snapshotURL
@@ -246,65 +267,86 @@ final class CompanionStore: ObservableObject {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               attrs[.type] as? FileAttributeType == .typeRegular,
               let size = attrs[.size] as? NSNumber,
-              size.intValue > 0 && size.intValue <= 32_768 else {
+              size.intValue > 0 && size.intValue <= 32_768,
+              let stamp = FileStamp.read(atPath: path) else {
+            lastSnapshotStamp = nil
+            lastParsedSnapshot = nil
             markSnapshotUnavailable("状态读取短暂中断；等待已验证数据",now:now)
             return
         }
         do {
-            let raw = try Data(contentsOf: url)
-            guard raw.count <= 32_768 else { throw CocoaError(.fileReadTooLarge) }
-            let parsed = try JSONDecoder().decode(CompanionSnapshot.self, from: raw)
-            guard parsed.schema == 1,
-                  parsed.updated_at_unix.isFinite,
-                  parsed.updated_at_unix <= now + 5,
-                  ["idle", "listening", "transcribing", "thinking", "tool_pending",
-                   "approval_pending", "voice_generating", "speaking", "error"].contains(parsed.phase)
-            else {
-                markSnapshotUnavailable("状态过期或格式不受支持",now:now)
-                return
+            let resolved: CompanionSnapshot
+            var snapshotDidChange = false
+            if stamp == lastSnapshotStamp, let cached = lastParsedSnapshot {
+                resolved = cached
+            } else {
+                let raw = try Data(contentsOf: url)
+                guard raw.count <= 32_768 else { throw CocoaError(.fileReadTooLarge) }
+                let parsed = try JSONDecoder().decode(CompanionSnapshot.self, from: raw)
+                guard parsed.schema == 1,
+                      parsed.updated_at_unix.isFinite,
+                      parsed.updated_at_unix <= now + 5,
+                      ["idle", "listening", "transcribing", "thinking", "tool_pending",
+                       "approval_pending", "voice_generating", "speaking", "error"].contains(parsed.phase)
+                else {
+                    lastSnapshotStamp = nil
+                    lastParsedSnapshot = nil
+                    markSnapshotUnavailable("状态过期或格式不受支持",now:now)
+                    return
+                }
+                resolved = parsed
+                lastSnapshotStamp = stamp
+                lastParsedSnapshot = parsed
+                if lastSnapshotBytes != raw {
+                    lastSnapshotBytes = raw
+                    snapshotDidChange = true
+                }
             }
-            let fresh = now - parsed.updated_at_unix <= 30
+            let fresh = now - resolved.updated_at_unix <= 30
             let privateHistoryAnchor = (attrs[.ownerAccountID] as? NSNumber)?.intValue == Int(getuid()) &&
                 ((attrs[.posixPermissions] as? NSNumber)?.intValue ?? 511) & 0o077 == 0
-            if parsed.session_verified != true || parsed.session_id?.isEmpty != false ||
+            if resolved.session_verified != true || resolved.session_id?.isEmpty != false ||
                 (!fresh && !privateHistoryAnchor) {
-                previewSessionID = nil
-                lastVerifiedPreview = []
+                if previewSessionID != nil { previewSessionID = nil }
+                if !lastVerifiedPreview.isEmpty { lastVerifiedPreview = [] }
             }
-            if (fresh || privateHistoryAnchor), parsed.session_verified == true,
-               let sid = parsed.session_id, !sid.isEmpty {
+            if (fresh || privateHistoryAnchor), resolved.session_verified == true,
+               let sid = resolved.session_id, !sid.isEmpty {
                 if previewSessionID != sid {
                     // Different official session: never attribute an older
                     // conversation to the new model/session.
                     previewSessionID = sid
                     lastVerifiedHistoryBytes = nil
+                    lastHistorySessionID = nil
+                    lastHistoryStamp = nil
                     lastVerifiedPreview = []
                 }
-                if let turns=parsed.conversation_preview, !turns.isEmpty,
+                if let turns=resolved.conversation_preview, !turns.isEmpty,
                    fresh && lastVerifiedPreview.count < turns.count {
                     lastVerifiedPreview=turns
                 }
                 reloadVerifiedHistory(sid,now:now)
             }
             guard fresh else {
+                lastSnapshotStamp = nil
+                lastParsedSnapshot = nil
                 markSnapshotUnavailable("状态过期，显示已验证的对话历史",now:now)
                 return
             }
             // Status may be rewritten with the same trusted contents by the
             // process poller. A redundant @Published snapshot causes the
             // entire chat Markdown/layout graph to run on every 600ms tick.
-            if lastSnapshotBytes != raw {
-                lastSnapshotBytes = raw
-                snapshot = parsed
+            if snapshotDidChange || snapshot == nil {
+                snapshot = resolved
             }
             if !snapshotReadHealthy { snapshotReadHealthy = true }
             lastTrustedSnapshotAt = now
             if !notice.isEmpty { notice = "" }
             if let wanted=requestedModel {
-                if parsed.session_verified == true &&
-                   parsed.model_confirmed == true &&
-                   parsed.model_selection_source == "dsh_native_session" &&
-                   parsed.model_id == wanted {
+                if resolved.session_verified == true &&
+                   resolved.model_confirmed == true &&
+                   resolved.model_selection_source == "dsh_native_session" &&
+                   resolved.model_id == wanted {
                     modelChangeNotice="已由官方DSH实际确认切换为 "+wanted
                     requestedModel=nil
                 } else if now-requestedModelAt>50 {
@@ -313,8 +355,20 @@ final class CompanionStore: ObservableObject {
                 }
             }
         } catch {
+            lastSnapshotStamp = nil
+            lastParsedSnapshot = nil
             markSnapshotUnavailable("状态文件无法验证",now:now)
         }
+    }
+
+    func refreshForTesting() {
+        lastHistoryReadAt = Date().timeIntervalSince1970 - 2.0
+        refresh()
+    }
+    var pendingRequestedModelForTesting: String? { requestedModel }
+    func setRequestedModelForTesting(_ model: String?, at timestamp: TimeInterval) {
+        requestedModel = model
+        requestedModelAt = timestamp
     }
 
     // This only reads a 0600, atomic host proof written *after* the physical
@@ -324,23 +378,45 @@ final class CompanionStore: ObservableObject {
         // Read verifiable device receipts even when this Mac UI was opened
         // before the backend LaunchAgent. No self-claimed connection.
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let url = home.appendingPathComponent("Library/Application Support/Deepseek-live/companion-native/device-link.json")
-        guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey,.isSymbolicLinkKey]),
+        let defaultURL = home.appendingPathComponent("Library/Application Support/Deepseek-live/companion-native/device-link.json")
+        let url = Self.deviceLinkURLOverride ?? defaultURL
+        guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
               info.isRegularFile == true, info.isSymbolicLink != true,
-              let raw = try? Data(contentsOf: url),raw.count < 1024,
-              let receipt = try? JSONDecoder().decode(PhysicalDeviceLink.self,from: raw),
-              receipt.schema == 1,receipt.started_at_unix.isFinite,
-              receipt.started_at_unix <= Date().timeIntervalSince1970 + 5,
-              Date().timeIntervalSince1970 - receipt.started_at_unix < 86400,
-              receipt.session_id.range(of:#"^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$"#,options:.regularExpression) != nil
-        else {
-            link=nil
+              let size = info.fileSize, size > 0 && size < 1024,
+              let stamp = FileStamp.read(atPath: url.path) else {
+            lastDeviceLinkStamp = nil
+            link = nil
             if physicalLink != "正在核验 ESP32 实体连接" {
-                physicalLink="正在核验 ESP32 实体连接"
+                physicalLink = "正在核验 ESP32 实体连接"
             }
             return
         }
-        link = receipt
+        let now = Date().timeIntervalSince1970
+        let receipt: PhysicalDeviceLink
+        if stamp == lastDeviceLinkStamp, let cached = link,
+           cached.started_at_unix <= now + 5,
+           now - cached.started_at_unix < 86400 {
+            receipt = cached
+        } else {
+            guard let raw = try? Data(contentsOf: url), raw.count < 1024,
+                  let decoded = try? JSONDecoder().decode(PhysicalDeviceLink.self,from: raw),
+                  decoded.schema == 1, decoded.started_at_unix.isFinite,
+                  decoded.started_at_unix <= now + 5,
+                  now - decoded.started_at_unix < 86400,
+                  decoded.session_id.range(of:#"^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$"#,options:.regularExpression) != nil
+            else {
+                lastDeviceLinkStamp = nil
+                link = nil
+                if physicalLink != "正在核验 ESP32 实体连接" {
+                    physicalLink = "正在核验 ESP32 实体连接"
+                }
+                return
+            }
+            lastDeviceLinkStamp = stamp
+            link = decoded
+            receipt = decoded
+        }
+        _ = receipt
         let nextPhysicalLink = !espVerified ? "ESP32 连接未核实" :
             (motionPackageVerified ? "ESP32 已握手 · SD历史包已确认" :
                                     "ESP32 已握手 · SD动画降级，语音仍可用")

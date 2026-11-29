@@ -50,10 +50,37 @@ struct VerifiedWiFiGateway: Decodable {
         }
     }
 
+    private final class ReadCache {
+        var filePath:String? = nil
+        var stamp:FileStamp? = nil
+        var result:VerifiedWiFiGateway? = nil
+    }
+    private static let readCacheLock=NSLock()
+    private static let readCache=ReadCache()
+    static var fileURLOverride: URL? = nil
+
+    private static func isValid(_ result:VerifiedWiFiGateway) -> Bool {
+        guard result.schema==1 && result.transport=="trusted_mac_lan",
+              result.updated_at_unix.isFinite,
+              result.active_devices >= 0 && result.active_devices <= 1,
+              result.pending_dsh_jobs >= 0 && result.pending_dsh_jobs <= 1,
+              result.completed_verified_dsh_offers >= 0,
+              abs(Date().timeIntervalSince1970-result.updated_at_unix)<15 else {
+            return false
+        }
+        if let phase=result.device_phase,
+           !["connecting","prewake_streaming","idle","recording","processing","audio_ready","speaking",
+             "error","disconnected"].contains(phase) { return false }
+        if let changed=result.phase_changed_at_unix,
+           (!changed.isFinite || changed>result.updated_at_unix+5 ||
+            changed > Date().timeIntervalSince1970+5) { return false }
+        return true
+    }
+
     static func read() -> VerifiedWiFiGateway? {
         let root=FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Deepseek-live/lan-pairing")
-        let file=root.appendingPathComponent("lan-gateway-status.json")
+        let file=fileURLOverride ?? root.appendingPathComponent("lan-gateway-status.json")
         guard let attrs=try? FileManager.default.attributesOfItem(atPath:file.path),
               let mode=attrs[.posixPermissions] as? NSNumber,
               mode.intValue & 0o077 == 0,
@@ -61,25 +88,29 @@ struct VerifiedWiFiGateway: Decodable {
               owner.intValue == Int(getuid()),
               let size=attrs[.size] as? NSNumber,
               size.intValue > 0 && size.intValue < 4096,
+              let stamp=FileStamp.read(atPath:file.path),
               let flags=try? file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey]),
-              flags.isRegularFile == true, flags.isSymbolicLink != true,
-              let data=try? Data(contentsOf:file),
-              let result=try? JSONDecoder().decode(VerifiedWiFiGateway.self,from:data),
-              result.schema==1 && result.transport=="trusted_mac_lan",
-              result.updated_at_unix.isFinite,
-              result.active_devices >= 0 && result.active_devices <= 1,
-              result.pending_dsh_jobs >= 0 && result.pending_dsh_jobs <= 1,
-              result.completed_verified_dsh_offers >= 0,
-              abs(Date().timeIntervalSince1970-result.updated_at_unix)<15 else {
+              flags.isRegularFile == true, flags.isSymbolicLink != true else {
             return nil
         }
-        if let phase=result.device_phase,
-           !["connecting","prewake_streaming","idle","recording","processing","audio_ready","speaking",
-             "error","disconnected"].contains(phase) { return nil }
-        if let changed=result.phase_changed_at_unix,
-           (!changed.isFinite || changed>result.updated_at_unix+5 ||
-            changed > Date().timeIntervalSince1970+5) { return nil }
-        return result
+        let cached:VerifiedWiFiGateway? = {
+            readCacheLock.lock()
+            defer { readCacheLock.unlock() }
+            return readCache.filePath == file.path && readCache.stamp == stamp ? readCache.result : nil
+        }()
+        if let cached {
+            return isValid(cached) ? cached : nil
+        }
+        guard let data=try? Data(contentsOf:file),
+              let result=try? JSONDecoder().decode(VerifiedWiFiGateway.self,from:data) else {
+            return nil
+        }
+        readCacheLock.lock()
+        readCache.filePath=file.path
+        readCache.stamp=stamp
+        readCache.result=result
+        readCacheLock.unlock()
+        return isValid(result) ? result : nil
     }
 }
 
@@ -117,9 +148,25 @@ enum VerifiedCompanionTransport {
 }
 
 struct WiFiGatewayStatusView: View {
+    private static let gatewayPollTimer = Timer.publish(every:4,on:.main,in:.common).autoconnect()
+    @Environment(\.managementHostVisible) private var hostVisible
     @Binding var live:VerifiedWiFiGateway?
     @State private var showDetails=false
+    @State private var receiptAgeSeconds=0
     var embedded=false
+
+    private func refreshLive() {
+        let latest=VerifiedWiFiGateway.read()
+        if let before=live,let next=latest {
+            if !before.sameVisibleStatus(as:next) { live=next }
+        } else if (live == nil) != (latest == nil) {
+            live=latest
+        }
+        if showDetails,let timestamp=(latest ?? live)?.updated_at_unix {
+            let nextAge=max(0,Int(Date().timeIntervalSince1970-timestamp))
+            if receiptAgeSeconds != nextAge { receiptAgeSeconds=nextAge }
+        }
+    }
 
     private var briefConnection:String {
         guard let live else {return "网关状态待确认"}
@@ -165,7 +212,7 @@ struct WiFiGatewayStatusView: View {
                 DisclosureGroup("无线连接详情",isExpanded:$showDetails) {
                     VStack(alignment:.leading,spacing:9) {
                         LabeledContent("最近网关回执",
-                           value:"\(max(0,Int(Date().timeIntervalSince1970-live.updated_at_unix))) 秒前")
+                           value:"\(receiptAgeSeconds) 秒前")
                         LabeledContent("进行中的任务",
                            value:live.pending_dsh_jobs == 1 ? "1项" : "无")
                         LabeledContent("加密链路",value:"WSS")
@@ -186,9 +233,18 @@ struct WiFiGatewayStatusView: View {
         .padding(embedded ? 0 : 16)
         .background(Color.primary.opacity(embedded ? 0 : 0.035),
                     in:RoundedRectangle(cornerRadius:12))
-        .onAppear{live=VerifiedWiFiGateway.read()}
-        .onReceive(Timer.publish(every:4,on:.main,in:.common).autoconnect()){_ in
-            live=VerifiedWiFiGateway.read()
+        .onAppear{refreshLive()}
+        .onChange(of:showDetails) { _,expanded in
+            if expanded,let timestamp=(VerifiedWiFiGateway.read() ?? live)?.updated_at_unix {
+                receiptAgeSeconds=max(0,Int(Date().timeIntervalSince1970-timestamp))
+            }
+        }
+        .onChange(of:hostVisible) { _,visible in
+            if visible { refreshLive() }
+        }
+        .onReceive(Self.gatewayPollTimer){_ in
+            guard hostVisible else { return }
+            refreshLive()
         }
     }
 
@@ -207,6 +263,8 @@ private struct R439WakeSettingReceipt:Decodable {
     let reason:String
 }
 struct PersistentWakeToggleView: View {
+    private static let wakePollTimer = Timer.publish(every:10,on:.main,in:.common).autoconnect()
+    @Environment(\.managementHostVisible) private var hostVisible
     var gatewayActive:Bool? = nil
     @State private var wanted=false
     @State private var eligible=false
@@ -232,23 +290,28 @@ struct PersistentWakeToggleView: View {
         } catch {return nil}
     }
     private func apply(_ result:R439WakeSettingReceipt) {
-        guard result.schema == 1 else { note="设置回执不受信";return }
-        wanted=result.requested_on
-        eligible=result.eligible
+        guard result.schema == 1 else {
+            if note != "设置回执不受信" { note="设置回执不受信" }
+            return
+        }
+        if wanted != result.requested_on { wanted=result.requested_on }
+        if eligible != result.eligible { eligible=result.eligible }
         let actualGatewayActive=VerifiedWiFiGateway.read()?.prewake_enabled ?? gatewayActive
+        let nextNote:String
         if result.requested_on && !result.enabled {
-            note="已保存但未生效 · 请核对当前固件与设备配对"
+            nextNote="已保存但未生效 · 请核对当前固件与设备配对"
         } else if result.enabled {
             if actualGatewayActive == true {
-                note="已启用 · 当前网关正在提供唤醒识别"
+                nextNote="已启用 · 当前网关正在提供唤醒识别"
             } else {
-                note="已启用 · 等待无线网关空闲重载或连接确认"
+                nextNote="已启用 · 等待无线网关空闲重载或连接确认"
             }
         } else if actualGatewayActive == true {
-            note="已关闭 · 等待当前无线对话结束后重载"
+            nextNote="已关闭 · 等待当前无线对话结束后重载"
         } else {
-            note="已关闭 · 可随时手动开启"
+            nextNote="已关闭 · 可随时手动开启"
         }
+        if note != nextNote { note=nextNote }
     }
     private func refresh() {
         guard !busy else {return}
@@ -299,7 +362,11 @@ struct PersistentWakeToggleView: View {
         }
         .accessibilityIdentifier("r439-persistent-wake-setting")
         .onAppear(perform:refresh)
-        .onReceive(Timer.publish(every:10,on:.main,in:.common).autoconnect()) { _ in
+        .onChange(of:hostVisible) { _,visible in
+            if visible { refresh() }
+        }
+        .onReceive(Self.wakePollTimer) { _ in
+            guard hostVisible else { return }
             refresh()
         }
     }

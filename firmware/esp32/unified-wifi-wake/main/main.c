@@ -1663,10 +1663,16 @@ static void animation_worker(void *unused){
         // successful tool action. Mac state commands always take precedence.
         uint32_t idle_tick=(uint32_t)xTaskGetTickCount();
         // R392: only reset idle timing around true mic/PCM/WSS activity.
-        // Prevent a >90s DSH or TTS run from triggering a pending bonus/idle
-        // action immediately after speaking; never truncate full SD m000.
+        // Passive MAC prewake streaming keeps r268_lan_busy=true while waiting
+        // for the wake word; treat only real dialogue turns as activity so
+        // Wi-Fi idle rotation works the same as USB standby.
+#ifdef DF_R434_MAC_PREWAKE_ONLY
+        const bool r268_lan_turn_busy=r268_lan_busy && !r434_prewake_active;
+#else
+        const bool r268_lan_turn_busy=r268_lan_busy;
+#endif
         static bool r392_had_real_activity=false;
-        const bool r392_real_activity=r268_lan_busy || capturing ||
+        const bool r392_real_activity=r268_lan_turn_busy || capturing ||
                                       speaking || h10_receiving;
         if(r392_real_activity)r392_had_real_activity=true;
         else if(r392_had_real_activity){
@@ -1678,7 +1684,7 @@ static void animation_worker(void *unused){
 #ifdef DF_H11_PREVIEW_STATES
         is_idle=strcmp(h11_current_state.phase,"idle")==0;
 #endif
-        if(is_idle && !r268_lan_busy &&
+        if(is_idle && !r268_lan_turn_busy &&
            !h28_touch_return_idle && !h28_touch_requested &&
            !capturing && !speaking && !h10_receiving &&
            h12_req_seq==h12_done_seq &&
@@ -2559,7 +2565,7 @@ static bool r435_embedded_wake_ack(void){
         esp_codec_dev_sample_info_t fmt={.sample_rate=24000,.channel=1,.bits_per_sample=16};
         if(esp_codec_dev_open(speaker,&fmt)==ESP_CODEC_DEV_OK){
             opened=true;
-            if(esp_codec_dev_set_out_vol(speaker,volume>80?80:volume)==ESP_CODEC_DEV_OK){
+            if(esp_codec_dev_set_out_vol(speaker,volume)==ESP_CODEC_DEV_OK){
                 // R436: first visual frame precedes the first local greeting
                 // PCM write, bounded at 250 ms to protect the 12s wake ticket.
                 r436_wake_ack_first_frame_ready=false;
@@ -2631,8 +2637,11 @@ static void r434_mac_prewake_worker(void *unused){
     r268_lan_busy=true;r434_prewake_active=true;
     r51_stop_requested=false;r434_touch_pending=false;
     bool hit=r268_lan_prewake_listen(&bridge);
-    r434_prewake_active=false;
     bool touch=r434_touch_pending;
+    if(!hit && !touch){
+     r268_lan_busy=false;r268_current_phase=R268_LAN_IDLE;
+    }
+    r434_prewake_active=false;
     r434_touch_pending=false;
     r51_stop_requested=false;
     if(hit){
@@ -2901,7 +2910,7 @@ static void r185_wake_greeting_worker(void *unused){
        !r225_voice_upload_active() && !r154_sd_upload_pause_requested){
         if(!speaker)speaker=bsp_audio_codec_speaker_init();
         if(speaker && r226_play_cached_wake(speaker,r225_audio_owner,
-                              volume>80?80:volume)==0){
+                              volume)==0){
             played=true;from_sd=true;r225_last_rc=0;r228_sd_stage=4;
         }
     }
@@ -2927,7 +2936,7 @@ static void r185_wake_greeting_worker(void *unused){
                 r228_sd_preload_rc=r226_preload_sd_wake();
                 if(r228_sd_preload_rc==0 &&
                    r226_play_cached_wake(speaker,r225_audio_owner,
-                                         volume>80?80:volume)==0){
+                                         volume)==0){
                     played=true;from_sd=true;r225_last_rc=0;r228_sd_stage=4;
                 }
             }
@@ -2935,7 +2944,7 @@ static void r185_wake_greeting_worker(void *unused){
                 r228_sd_stage=3;
                 r259_local_speaking_visual=(clip!=0);
                 r228_sd_stream_rc=r224_play_onboard_sd((r224_clip_t)clip,speaker,
-                                 r225_audio_owner,volume>80?80:volume);
+                                 r225_audio_owner,volume);
                 r259_local_speaking_visual=false;
                 r225_last_rc=r228_sd_stream_rc;
                 from_sd=(r225_last_rc==0);
@@ -2978,7 +2987,7 @@ static void r185_wake_greeting_worker(void *unused){
                 .sample_rate=24000,.channel=1,.bits_per_sample=16
             };
             if(esp_codec_dev_open(speaker,&fmt)==ESP_CODEC_DEV_OK){
-                (void)esp_codec_dev_set_out_vol(speaker,volume>80?80:volume);
+                (void)esp_codec_dev_set_out_vol(speaker,volume);
                 size_t total=(n-44u)/2u;
                 played=true;
                 for(size_t offset=0;offset<total;offset+=480u){

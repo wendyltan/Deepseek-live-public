@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Shared companion state models, palette, and USB serial hint for CompanionMini.
 import AppKit
+import Darwin
 import SwiftUI
 
 struct CompanionStep: Decodable {
@@ -136,4 +137,74 @@ enum ESPUSBSerialPresence {
         return matches.count == 1 ? "/dev/" + matches[0] : nil
     }
     static var detected: Bool { currentPort() != nil }
+}
+
+// POSIX file identity + nanosecond mtime stamp so equal-length, same-second
+// atomic replacements (new inode) still invalidate read caches immediately.
+struct FileStamp: Equatable {
+    let dev: Int32
+    let ino: UInt64
+    let size: Int64
+    let mtimeSec: Int
+    let mtimeNsec: Int
+
+    static func read(atPath path: String) -> FileStamp? {
+        var st = stat()
+        guard lstat(path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        return FileStamp(
+            dev: st.st_dev,
+            ino: st.st_ino,
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec
+        )
+    }
+
+    static func readTrustedPrivate(
+        atPath path: String,
+        minSize: Int64 = 1,
+        maxSize: Int64
+    ) -> FileStamp? {
+        var st = stat()
+        guard lstat(path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              (st.st_mode & 0o077) == 0,
+              st.st_uid == getuid(),
+              st.st_size >= minSize && st.st_size <= maxSize else {
+            return nil
+        }
+        return FileStamp(
+            dev: st.st_dev,
+            ino: st.st_ino,
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec
+        )
+    }
+}
+
+private struct ManagementHostVisibleKey: EnvironmentKey {
+    static let defaultValue: Bool = true
+}
+
+extension EnvironmentValues {
+    var managementHostVisible: Bool {
+        get { self[ManagementHostVisibleKey.self] }
+        set { self[ManagementHostVisibleKey.self] = newValue }
+    }
+}
+
+@MainActor
+final class ManagementWindowState: ObservableObject {
+    static let shared = ManagementWindowState()
+    @Published var isVisible: Bool = false
+}
+
+@MainActor
+final class CompanionFloatingWindowState: ObservableObject {
+    static let shared = CompanionFloatingWindowState()
+    @Published var isVisible: Bool = false
 }

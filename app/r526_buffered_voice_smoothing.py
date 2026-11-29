@@ -13,6 +13,12 @@ import math
 import sys
 import warnings
 
+from app.voice_loudness_config import (
+    R503_DUCK_MIN_GAIN as MIN_GAIN,
+    R503_DUCK_SMOOTH as SMOOTH,
+    START_DUCK_RMS,
+)
+
 try:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
@@ -22,14 +28,6 @@ except ImportError:
 
 FRAME_SAMPLES = 4800  # 200ms at mono 24kHz
 MINI_SAMPLES = 240    # 10ms; gain changes are only a fraction of a percent
-# R635: measured real long replies repeatedly ducked 54/47 separate 200ms
-# windows; a 50% step toward 0.64x can sound like a sudden quiet sentence.
-# Keep attenuation-only protection but cap one 200ms change to <8%;
-# avoid ducking normal spoken syllables near 4k RMS.
-# Leave ordinary R503 speech and emphasis below 6400 RMS untouched.
-START_DUCK_RMS = 6400
-MIN_GAIN = 0.78
-SMOOTH = 0.35
 
 
 def _gain_for_level(rms: float) -> float:

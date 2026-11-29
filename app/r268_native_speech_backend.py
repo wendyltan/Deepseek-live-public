@@ -81,7 +81,7 @@ class NativeSpeechBackend:
         from app.r38_memory_retrieval import safe_context
         from app.r252_stable_voice_phrases import stable_voice_plan
         from app.r336_wifi_voice_plan import wifi_voice_phrases
-        from app.r336_wifi_weather import wifi_weather_reply
+        from app.r336_wifi_weather import WEATHER_UNAVAILABLE, wifi_weather_reply
         from app.r458_voice_text import voice_ready_reply
         from app.r458_verified_clock import local_datetime_reply
         from app.r458_stable_pcm import TurnLevelMatcher,TurnWideLoudnessLift
@@ -343,6 +343,7 @@ class NativeSpeechBackend:
                 if projector is not None and hasattr(projector,"weather_result"):
                     projector.weather_result(reply,same_session=True,verified=True,
                                              available=local_weather.available)
+                    projector.write()
             else:
                 self._mark("dsh_started")
                 dsh_start = time.monotonic()
@@ -570,11 +571,12 @@ class NativeSpeechBackend:
         # R576: the user accepted R503 for short AND long Chinese Wi-Fi
         # speech, including Pinky. A progress fragment already emitted must
         # pin the same voice throughout this specific physical turn.
-        endpoint=(progress_voice_endpoint if progress_voice_endpoint else
-                  choose_voice(origin=reply_origin,spoken=spoken,
-                               source_chars=len(reply),
-                               summarized_long=compiled_long,
-                               phone_report=phone_report))
+        if reply_origin == WEATHER_UNAVAILABLE:
+            endpoint = BASELINE
+        else:
+            endpoint = progress_voice_endpoint or choose_voice(
+                origin=reply_origin, spoken=spoken, source_chars=len(reply),
+                summarized_long=compiled_long, phone_report=phone_report)
         profile=profile_name(endpoint)
         if on_voice_profile is not None and not progress_announced:
             on_voice_profile(profile)  # Before any first PCM/audio offer.

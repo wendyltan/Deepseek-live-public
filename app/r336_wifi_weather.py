@@ -51,6 +51,5 @@ def wifi_weather_reply(transcript: str) -> VerifiedWeatherReply | None:
         return VerifiedWeatherReply(text,WEATHER_OK,True)
     except WeatherUnavailable:
         return VerifiedWeatherReply(
-            "暂时没能核实当前配置地区的实时天气，不能给你编造温度或降雨情况。"
-            "请稍后重试，或在Mac查看可信天气来源。",
+            "暂时没能核实当前配置地区的实时天气，请稍后再试。",
             WEATHER_UNAVAILABLE,False)

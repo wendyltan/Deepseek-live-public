@@ -25,7 +25,7 @@ private struct AutoMemoryList: Decodable {
     let schema: Int
     let items: [AutoMemoryEntry]
 }
-private struct VoiceMemoryCandidate: Decodable, Identifiable {
+private struct VoiceMemoryCandidate: Decodable, Identifiable, Equatable {
     let id: String
     let text: String
     let created_at: Double
@@ -68,6 +68,8 @@ private final class MemoryOverviewModel: ObservableObject {
     @Published private(set) var manualCount: Int? = nil
     @Published private(set) var unifiedFacts: [R308UnifiedMemoryItem] = []
     @Published private(set) var manualStatusIssue = ""
+    private var lastCandidateStamp: FileStamp? = nil
+    private var cachedCandidateItems: [VoiceMemoryCandidate] = []
     // The macOS user chooses access explicitly. Retain the scope only for
     // this App lifetime; never automatically ask for access or persist paths
     // to unrelated user volumes.
@@ -322,17 +324,33 @@ private final class MemoryOverviewModel: ObservableObject {
     }
 
     func refreshCandidates() {
-        candidates = []
-        if safeRegularFile(Self.candidateURL,maxSize:32768),
-           let raw = try? Data(contentsOf:Self.candidateURL),
-           let list = try? JSONDecoder().decode(VoiceMemoryQueue.self,from:raw),
-           list.schema == 1 && list.items.count <= 24 {
-            candidates=list.items.filter {
-                $0.text.count > 0 && $0.text.count <= 200 &&
-                $0.created_at <= Date().timeIntervalSince1970 + 5 &&
-                Date().timeIntervalSince1970 - $0.created_at <= 14*86400
-            }
+        let url = Self.candidateURL
+        guard safeRegularFile(url,maxSize:32768),
+              let stamp = FileStamp.read(atPath:url.path) else {
+            lastCandidateStamp = nil
+            cachedCandidateItems = []
+            if !candidates.isEmpty { candidates = [] }
+            return
         }
+        if stamp != lastCandidateStamp {
+            guard let raw = try? Data(contentsOf:url),
+                  let list = try? JSONDecoder().decode(VoiceMemoryQueue.self,from:raw),
+                  list.schema == 1 && list.items.count <= 24 else {
+                lastCandidateStamp = nil
+                cachedCandidateItems = []
+                if !candidates.isEmpty { candidates = [] }
+                return
+            }
+            lastCandidateStamp = stamp
+            cachedCandidateItems = list.items
+        }
+        let now = Date().timeIntervalSince1970
+        let nextCandidates = cachedCandidateItems.filter {
+            $0.text.count > 0 && $0.text.count <= 200 &&
+            $0.created_at <= now + 5 &&
+            now - $0.created_at <= 14*86400
+        }
+        if candidates != nextCandidates { candidates = nextCandidates }
     }
 
     func refresh() {
@@ -493,6 +511,8 @@ private enum R307MemoryTab: String, CaseIterable, Identifiable {
 }
 
 struct MemoryOverviewSheet: View {
+    private static let pollTimer = Timer.publish(every:4,on:.main,in:.common).autoconnect()
+    @Environment(\.managementHostVisible) private var hostVisible
     @StateObject private var model = MemoryOverviewModel()
     @Binding var isPresented: Bool
     var embedded: Bool = false
@@ -942,10 +962,19 @@ struct MemoryOverviewSheet: View {
             // action instead of the default saved list. Do not auto-approve.
             if !model.candidates.isEmpty { selectedTab = .review }
         }
-        .onReceive(Timer.publish(every:4,on:.main,in:.common).autoconnect()) { _ in
+        .onReceive(Self.pollTimer) { _ in
+            guard hostVisible else { return }
             // R673: a Wi-Fi voice proposal may arrive while this page stays
             // on 已记住. Poll the private review queue regardless of tab,
             // without writing memory or interrupting an in-progress form.
+            let previouslyEmpty = model.candidates.isEmpty
+            model.refreshCandidates()
+            if previouslyEmpty && !model.candidates.isEmpty && selectedTab == .saved {
+                selectedTab = .review
+            }
+        }
+        .onChange(of: hostVisible) { _, visible in
+            guard visible else { return }
             let previouslyEmpty = model.candidates.isEmpty
             model.refreshCandidates()
             if previouslyEmpty && !model.candidates.isEmpty && selectedTab == .saved {
